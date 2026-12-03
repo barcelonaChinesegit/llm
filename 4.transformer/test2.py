@@ -577,7 +577,7 @@ def main():
         average_loss = total_loss / len(dataloader)
         loss_records.append(average_loss)
         print_gpu_status()
-        print(f"Epoch {epoch + 1} completed, Average Loss: {average_loss}")
+        print(f"Epoch {epoch + 1} completed, Average Loss: {average_loss}, best_loss: {best_loss:.6f}")
 
         # 提前停止机制
         # (1).如果当前epoch的平均损失低于历史最低损失，则更新最优记录并保存模型权重
@@ -587,7 +587,7 @@ def main():
             patience_counter = 0 # 损失出现改善，将连续未改善的epoch计数器重新置零
             # 使用固定的文件名保存模型权重，每次保存都会覆盖之前的最优权重，因此最终只保留历史平均损失最低的模型权重
             torch.save(model.state_dict(), 'Decoder_best_weights.pth')
-            print(f"Best model saved! Epoch: {best_epoch}, Loss: {best_loss:.6f}, best_loss: {best_loss:.6f}")
+            print(f"Best model saved! Epoch: {best_epoch}, Loss: {best_loss:.6f}")
         # (2).如果当前epoch的平均损失未低于历史最低损失，则将计数器加1
         else:
             patience_counter += 1
@@ -598,6 +598,208 @@ def main():
             break
     print("Training completed.")
     print(f"Best Epoch: {best_epoch}, Best Loss: {best_loss:.6f}")
+
+# 十四.top_k_sampling：根据Top-K采样策略，从模型的预测结果中随机采样下一个Token
+def top_k_sampling(logits, top_k=10, temperature=0.8,
+                   forbidden_token_ids=(0, 1, 2)):
+    """
+    从模型的预测分数中进行Top-K采样，返回采样得到的Token ID。
+    参数：
+        logits (Tensor)：模型输出的预测分数，形状为(1, seq_len, vocab_size)。
+                         当前模型实际返回的是Log Softmax计算后的对数概率。
+        top_k (int)：仅从预测分数最高的K个Token中进行随机采样。
+        temperature (float)：采样温度，用于控制文本生成的随机性，必须大于0。
+        forbidden_token_ids (tuple)：禁止生成的特殊Token ID，默认屏蔽<pad>、<unk>和<sos>。
+    返回值：
+        int：被随机采样选中的Token在原始词汇表中的ID。
+    注意：当前函数仅支持batch_size=1的单句文本生成。
+    """
+    # 1.检查采样参数是否合法
+    if temperature <= 0:
+        raise ValueError("temperature必须大于0")
+    if top_k <= 0:
+        raise ValueError("top_k必须大于0")
+    if logits.size(0) != 1:
+        raise ValueError("当前函数仅支持batch_size=1的单句文本生成")
+
+    # 2.获取模型最后一个时间步的预测结果
+    # 因为最后一个位置对应的是对下一个尚未生成的Token的预测
+    # 由于当前函数仅支持单句文本生成，因此直接消除batch维度
+    # 张量形状：(1, seq_len, vocab_size) -> (vocab_size,)
+    logits = logits[0, -1, :]
+
+    # 3.禁止模型生成填充符、未知词和起始符
+    # 将<pad>、<unk>和<sos>对应的预测分数设置为负无穷
+    # 使其经过后续Softmax计算后的概率为0，从而无法被随机采样选中
+    for token_id in forbidden_token_ids:
+        logits[token_id] = float("-inf")
+
+    # 4.通过Temperature调整预测概率分布
+    # temperature必须大于0，通过除法改变各Token预测分数之间的差距
+    # temperature小于1：扩大分数差距，使概率分布更加集中，降低随机性
+    # temperature等于1：不改变预测分数
+    # temperature大于1：缩小分数差距，使概率分布更加平缓，提高随机性
+    logits = logits / temperature
+
+    # 5.进行Top-K筛选，获取预测分数最高的K个Token及其对应的索引
+    # min用于防止top_k超过词汇表大小
+    # top_k_logits和top_k_indices的形状均为(k,)
+    top_k_logits, top_k_indices = torch.topk(logits, k=min(top_k, logits.size(-1)), dim=-1)
+
+    # 6.将Top-K筛选后的对数分数转换为普通概率，并重新归一化
+    # 使保留下来的K个Token的概率之和为1，用于后续随机采样
+    # 模型forward返回的是Log Softmax计算后的对数概率，而不是普通概率。
+    # 此外，经过特殊Token屏蔽、Temperature缩放和Top-K筛选后，
+    # 原有概率分布已经发生改变，因此需要通过Softmax重新归一化。
+    # probabilities的形状为(k,)
+    probabilities = F.softmax(top_k_logits, dim=-1)
+
+    # 7.根据概率分布随机采样一个Token
+    # multinomial返回的是被抽中Token在Top-K候选列表中的位置索引，而不是该Token在原始词汇表中的ID。
+    # 张量形状：(k,) -> (1,)
+    sampled_index = torch.multinomial(probabilities, num_samples=1)
+
+    # 8.根据候选位置索引获取原始词汇表中的真实Token ID，并转换为Python整数
+    next_token_id = top_k_indices[sampled_index].item()
+    return next_token_id
+
+# 十五.generate_sequence：通过自回归方式逐个生成Token，构建完整的Token ID序列
+def generate_sequence(model, initial_input, eos_token_id=3,
+                      max_length=100, top_k=10, device=None,
+                      seq_len=512, temperature=0.8,
+                      forbidden_token_ids=(0, 1, 2)):
+    """
+    参数：
+        model (nn.Module)：已经完成训练并加载模型权重的语言模型。
+        initial_input (list[int])：用户输入文本经过词汇表编码后的Token ID列表。
+        eos_token_id (int)：结束符<eos>对应的Token ID。
+        max_length (int)：最多生成的新Token数量，不包含用户输入的Token。
+        top_k (int)：Top-K采样中保留的候选Token数量。
+        device (torch.device或str)：模型推理使用的设备。
+        seq_len (int)：模型支持的最大输入序列长度。
+        temperature (float)：采样温度，控制文本生成的随机性。
+        forbidden_token_ids (tuple)：禁止模型生成的特殊Token ID。
+    返回值：
+        list[int]：包含原始输入和模型新生成Token的完整Token ID列表。
+    """
+    # 1.设置模型为评估模式，关闭Dropout等训练时使用的机制
+    model.eval()
+
+    # 2.如果未指定运行设备，则直接获取模型当前所在的设备
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # 3.初始化生成序列
+    # 使用list()复制原始输入列表，避免后续append操作修改initial_input
+    generated_seq = list(initial_input)
+
+    # 4.关闭梯度计算，减少推理过程中的显存开销
+    with torch.no_grad():
+        # 5.自回归生成，每次循环预测一个新的Token
+        for _ in range(max_length):
+            # (1).截取最近的seq_len个Token，防止超过位置编码的最大长度
+            input_ids = generated_seq[-seq_len:]
+            # (2).将Token ID列表转换为Tensor，添加batch维度(输入到模型transformer里必须是三维数据)，并移动至指定设备
+            # 张量形状：(当前序列长度,) -> (1, 当前序列长度)
+            input_seq = torch.tensor(input_ids, dtype=torch.long, device=device).unsqueeze(0)
+            # (3).将当前序列输入模型，预测下一个Token
+            # 模型与训练时一样，仍然会为输入序列中的每个Token位置输出预测结果
+            # 但自回归生成时，只需要最后一个位置的预测结果，因为该位置可以根据当前输入窗口中的全部上下文预测下一个Token
+            # log_probs形状：(1, 当前序列长度, vocab_size)
+            log_probs = model(input_seq)
+            # (4).使用Top-K采样策略，从log_probs中随机采样下一个Token
+            next_token = top_k_sampling(log_probs, top_k=top_k, temperature=temperature, forbidden_token_ids=forbidden_token_ids)
+            # (5).将新生成的Token添加到序列末尾
+            # 下一次循环时，新生成的Token也会作为模型的输入
+            generated_seq.append(next_token)
+            # (6).如果生成了<eos>结束符，则停止本次文本生成
+            if next_token == eos_token_id:
+                break
+    # 6.返回包含原始输入和新生成Token的完整序列
+    return generated_seq
+
+# 十六.one_sentence_tokens_to_ids：对单句文本进行分词并转换为Token ID
+def one_sentence_tokens_to_ids(sentence, vocab_table):
+    """
+    参数：
+        sentence (str)：需要进行编码的单句文本。
+        vocab_table (Vocab)：训练时构建并保存的词汇表。
+    返回值：
+        list[int]：单句文本经过词汇表编码后的Token ID列表。
+    注意：该函数只接受单个字符串，不接受列表或嵌套列表。
+    """
+    # 1.检查输入是否为字符串
+    if not isinstance(sentence, str):
+        raise TypeError("当前函数只能接受单个字符串")
+    # 2.使用jieba对输入文本进行分词
+    test_split = jieba.lcut(sentence)
+    # 3.为输入文本添加起始符号<sos>
+    # 训练阶段需要同时添加<sos>和<eos>，因为训练数据是完整文本；推理阶段只添加<sos>，因为用户输入的是等待模型续写的文本。
+    # <eos>应当由模型自行预测生成，并作为自回归生成的停止条件。
+    content = ["<sos>"] + test_split
+    # 4.直接使用训练时构建的词汇表进行编码
+    return vocab_table.convert_tokens_to_ids(content)
+
+# 十七.one_sentence_ids_to_tokens：将Token ID序列还原为文本，并过滤特殊Token
+def one_sentence_ids_to_tokens(content, vocab_table):
+    """
+    参数：
+        content (list[int])：需要解码的Token ID列表。
+        vocab_table (Vocab)：训练时构建并保存的词汇表。
+    返回值：
+        str：完成解码并过滤特殊Token后的文本。
+    """
+    # 1.使用词汇表将Token ID转换回原始Token
+    content = vocab_table.convert_ids_to_tokens(content)
+    # 2.定义需要从最终生成文本中删除的特殊Token
+    remove_tokens = {"<pad>", "<sos>", "<eos>", "<unk>"}
+    # 3.过滤特殊Token，并将剩余Token拼接成完整文本
+    result = "".join([
+        token for token in content if token not in remove_tokens
+    ])
+    # 4.返回生成的文本
+    return result
+
+# 十八.one_sentence_test：封装单句文本的编码、自回归生成和解码流程
+def one_sentence_test(sentence, vocab_table, model,
+                      top_k=10, temperature=0.8,
+                      max_length=100, seq_len=512, device=None):
+    """
+    参数：
+        sentence (str)：用户输入的待续写文本。
+        vocab_table (Vocab)：训练时构建并保存的词汇表。
+        model (nn.Module)：已经加载模型权重的语言模型。
+        top_k (int)：Top-K采样中保留的候选Token数量。
+        temperature (float)：采样温度。
+        max_length (int)：最多生成的新Token数量。
+        seq_len (int)：模型支持的最大输入序列长度。
+        device (torch.device或str)：模型推理使用的设备。
+    返回值：
+        str：模型新生成的文本，不包含用户原始输入。
+    """
+    # 1.将用户输入的文本转换为Token ID列表
+    content = one_sentence_tokens_to_ids(sentence, vocab_table)
+    # 2.调用generate_sequence函数进行自回归文本生成
+    generate_seq = generate_sequence(
+        model=model,
+        initial_input=content,
+        eos_token_id=vocab_table["<eos>"],
+        max_length=max_length,
+        top_k=top_k,
+        device=device,
+        seq_len=seq_len,
+        temperature=temperature,
+        forbidden_token_ids=(
+            vocab_table["<pad>"],
+            vocab_table["<unk>"],
+            vocab_table["<sos>"]
+        )
+    )
+    # 3.generate_sequence返回的序列同时包含原始输入和新生成的Token
+    # 因此通过切片去除用户原始输入，只保留模型新生成的Token
+    generated_ids = generate_seq[len(content):]
+    # 4.将模型新生成的Token ID还原为文本并返回
+    return one_sentence_ids_to_tokens(generated_ids, vocab_table)
 
 def test():
     # 1.加载训练时保存的词汇表
@@ -611,8 +813,8 @@ def test():
 
     # 3.定义文本生成相关超参数
     max_new_tokens = 100  # 单次最多生成100个新Token
-    temperature = 0.8    # 采样温度，控制生成结果的随机性
-    top_k = 10          # 仅从预测概率最高的10个Token中进行采样
+    temperature = 0.8     # 采样温度，控制生成结果的随机性
+    top_k = 10            # 仅从预测分数最高的10个Token中进行采样
 
     # 4.设置模型运行设备
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -638,69 +840,20 @@ def test():
             break
         if not text.strip():
             continue
-        # (2).使用jieba对输入文本进行分词，并添加起始Token
-        # 注意：这里不能添加<eos>，因为输入文本尚未生成结束
-        tokens = ["<sos>"] + jieba.lcut(text)
-        # (3).使用词汇表将Token转换为Token ID
-        token_ids = vocab.convert_tokens_to_ids(tokens)
-        # (4).用于保存模型新生成的Token ID
-        generated_ids = []
-        # (5).关闭梯度计算，减少推理过程中的显存开销
-        with torch.no_grad():
-            # (6).自回归生成，每次循环预测一个新的Token
-            for _ in range(max_new_tokens):
-                # ①.截取最近的seq_len个Token，防止超过位置编码的最大长度
-                input_ids = token_ids[-seq_len:]
-
-                # ②.转换为二维Tensor，并添加batch维度
-                # 张量形状：(seq_len,) -> (1, seq_len)
-                inputs = torch.tensor(input_ids, dtype=torch.long, device=device).unsqueeze(0)
-
-                # ③.将当前序列输入模型，进行前向传播
-                # outputs形状：(1, 当前序列长度, vocab_size)
-                outputs = model(inputs)
-
-                # ④.只取最后一个位置的预测结果
-                # 因为最后一个位置对应的是下一个尚未生成的Token
-                # next_token_scores形状：(vocab_size,)
-                next_token_scores = outputs[0, -1, :].clone()
-
-                # ⑤.禁止模型生成填充符和起始符
-                next_token_scores[vocab["<pad>"]] = float("-inf")
-                next_token_scores[vocab["<sos>"]] = float("-inf")
-
-                # ⑥.通过Temperature调整预测概率分布
-                next_token_scores = next_token_scores / temperature
-
-                # ⑦.Top-K采样：选取预测分数最高的K个Token
-                top_k_scores, top_k_indices = torch.topk(
-                    next_token_scores, k=min(top_k, vocab_size)
-                )
-
-                # ⑧.将Top-K预测分数转换为概率分布
-                probabilities = F.softmax(top_k_scores, dim=-1)
-
-                # ⑨.根据概率分布随机采样一个Token
-                sampled_index = torch.multinomial(probabilities,
-                                                  num_samples=1)
-                next_token_id = top_k_indices[sampled_index].item()
-
-                # ⑩.如果生成了结束符，则停止本次文本生成
-                if next_token_id == vocab["<eos>"]:
-                    break
-
-                # ⑪.将新生成的Token添加到原始序列末尾
-                # 下一次前向传播时，新生成的Token也会作为模型的输入
-                token_ids.append(next_token_id)
-                generated_ids.append(next_token_id)
-
-        # 9.将模型生成的Token ID转换回原始Token
-        generated_tokens = vocab.convert_ids_to_tokens(generated_ids)
-
-        # 10.将所有生成的Token拼接为完整文本并输出
-        generated_text = "".join(generated_tokens)
+        # (2).调用单句文本测试函数，完成编码、自回归生成和解码
+        generated_text = one_sentence_test(
+            sentence=text,
+            vocab_table=vocab,
+            model=model,
+            top_k=top_k,
+            temperature=temperature,
+            max_length=max_new_tokens,
+            seq_len=seq_len,
+            device=device
+        )
+        # (3).输出模型新生成的文本
         print(f"模型：{generated_text}")
 
 if __name__=="__main__":
-    main()    # 模型训练
-    # test()    # 模型测试
+    # main()    # 模型训练
+    test()    # 模型测试
